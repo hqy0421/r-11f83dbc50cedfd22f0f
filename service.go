@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
 	"sync"
 	"time"
 
@@ -27,6 +28,13 @@ type Service struct {
 	Ledger       *monitor.Ledger
 	defaultLease time.Duration
 	replay       *control.ReplayGuard
+	// dirty scopes a refresh to the (interface, group) buckets a transaction
+	// actually touched. flushRefreshes expands each bucket only to its already
+	// published sources and rebuilds just those plans, never the interface.
+	dirty map[listeners.GroupScope]struct{}
+	// pendingSince records the clock instant of held expiry-driven refreshes, so
+	// a same-instant rule switch can merge into one flush before publication.
+	pendingSince time.Time
 }
 
 type ServiceConfig struct {
@@ -59,7 +67,7 @@ func New(config ServiceConfig) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	service := &Service{clock: config.Clock, Listeners: table, Filters: filters.NewEngine(), Queries: scheduler, Plans: plans, Forward: engine, Monitor: monitor.New(config.Clock.Now), Ledger: monitor.NewLedger(4096), defaultLease: config.Query.DefaultLease, replay: replay}
+	service := &Service{clock: config.Clock, Listeners: table, Filters: filters.NewEngine(), Queries: scheduler, Plans: plans, Forward: engine, Monitor: monitor.New(config.Clock.Now), Ledger: monitor.NewLedger(4096), defaultLease: config.Query.DefaultLease, replay: replay, dirty: make(map[listeners.GroupScope]struct{})}
 	return service, nil
 }
 
@@ -130,6 +138,12 @@ func (s *Service) ApplyControl(message control.Message) (control.Receipt, error)
 				return control.Receipt{}, err
 			}
 		}
+		// A successful upsert may have changed membership, the lease, or this
+		// receiver's source rule. Marking the bucket dirty is a cheap "may be
+		// affected" hint; ComputeScopedPlan makes the authoritative decision by
+		// comparing the resulting recipient set, so a refresh that leaves
+		// eligibility unchanged still publishes nothing and burns no generation.
+		s.markDirty(listeners.GroupScope{Interface: key.Interface, Group: key.Group})
 		if changed {
 			receipt.Applied++
 		} else {
@@ -137,7 +151,112 @@ func (s *Service) ApplyControl(message control.Message) (control.Receipt, error)
 		}
 	}
 	s.replay.Record(message.Header)
+	// Any expiry-driven change held for this same instant is already in dirty, so
+	// this single flush publishes exactly one generation per affected plan.
+	if err := s.flushRefreshes(now); err != nil {
+		return control.Receipt{}, err
+	}
+	s.pendingSince = time.Time{}
 	return receipt, nil
+}
+
+// markDirty records one affected (interface, group) bucket. The map key
+// coalesces repeated touches within the same transaction (and the same clock
+// instant), so a rule switch and a coincident membership expiry on one bucket
+// publish exactly one plan generation per source.
+func (s *Service) markDirty(scope listeners.GroupScope) {
+	if s.dirty == nil {
+		s.dirty = make(map[listeners.GroupScope]struct{})
+	}
+	s.dirty[scope] = struct{}{}
+}
+
+// flushRefreshes turns dirty buckets into scoped plan rebuilds. For each dirty
+// bucket only its currently published plan keys (interface/group/source) are
+// rebuilt, reading just that group's active members through the listener index.
+// Keys whose recipient set did not change consume no generation. A publication
+// failure rolls that key's engine cache back and is collected; every other key
+// still publishes, and the failed key keeps serving its previous generation.
+func (s *Service) flushRefreshes(now time.Time) error {
+	if len(s.dirty) == 0 {
+		return nil
+	}
+	scopes := make([]listeners.GroupScope, 0, len(s.dirty))
+	for scope := range s.dirty {
+		scopes = append(scopes, scope)
+	}
+	sort.Slice(scopes, func(i, j int) bool {
+		if scopes[i].Interface != scopes[j].Interface {
+			return scopes[i].Interface < scopes[j].Interface
+		}
+		return scopes[i].Group.Compare(scopes[j].Group) < 0
+	})
+	var failures []error
+	for _, scope := range scopes {
+		// A bucket with no published plan has nothing to refresh; the next
+		// datagram builds it on demand from current authoritative state.
+		for _, planKey := range s.Plans.AffectedKeys(scope) {
+			plan, changed := s.Filters.ComputeScopedPlan(planKey, s.Listeners, now)
+			if !changed {
+				continue
+			}
+			// Reserve the next generation only for a plan whose content changed.
+			committed := s.Filters.CommitScopedPlan(plan)
+			if err := s.Plans.Publish(committed); err != nil {
+				// Publication rejected the new generation (e.g. an injected
+				// fault). Roll the engine cache back so the previously published
+				// plan remains the live generation and a later retry can still
+				// detect the same content difference and republish.
+				s.Filters.RollbackScopedPlan(planKey, committed.Generation)
+				failures = append(failures, fmt.Errorf("refresh %s: %w", planKey.Source, err))
+				continue
+			}
+			s.Filters.ClearRollback(planKey)
+		}
+	}
+	clear(s.dirty)
+	return errors.Join(failures...)
+}
+
+// Advance drives the query clock. Membership expiries that fire at this instant
+// are recorded as pending refreshes rather than flushed immediately, so a
+// control transaction arriving at the very same clock instant (a rule switch
+// coinciding with an expiry) can merge with them into a single generation.
+// Pending changes left over from a strictly earlier clock instant cannot gain a
+// same-instant transaction anymore and are flushed at the top of this tick; an
+// operational loop may also call FlushPending explicitly.
+func (s *Service) Advance() []queries.Event {
+	s.mu.Lock()
+	now := s.clock.Now()
+	// Publish any expiry-driven refresh deferred from a prior instant first.
+	if !s.pendingSince.IsZero() && s.pendingSince.Before(now) {
+		_ = s.flushRefreshes(now)
+		s.pendingSince = time.Time{}
+	}
+	events := s.Queries.Advance()
+	for _, event := range events {
+		if event.Removed != nil {
+			s.markDirty(listeners.GroupScope{Interface: event.Removed.Interface, Group: event.Removed.Group})
+			s.pendingSince = now
+		}
+	}
+	s.mu.Unlock()
+	return events
+}
+
+// FlushPending publishes any refreshes deferred from a prior clock instant —
+// used by operational loops that want expiries to become visible without
+// waiting for the next clock tick. Control transactions flush automatically.
+func (s *Service) FlushPending() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.dirty) == 0 {
+		s.pendingSince = time.Time{}
+		return nil
+	}
+	err := s.flushRefreshes(s.clock.Now())
+	s.pendingSince = time.Time{}
+	return err
 }
 
 func (s *Service) DecodeAndApply(frame []byte) (control.Receipt, error) {
@@ -149,8 +268,12 @@ func (s *Service) DecodeAndApply(frame []byte) (control.Receipt, error) {
 }
 
 func (s *Service) PublishPlan(interfaceName string, group, source netip.Addr) (filters.Plan, error) {
-	members := s.Listeners.Active(interfaceName, s.clock.Now())
-	plan := s.Filters.BuildPlan(interfaceName, group, source, members, s.clock.Now())
+	now := s.clock.Now()
+	key := filters.PlanKey{Interface: interfaceName, Group: group.Unmap(), Source: source.Unmap()}
+	// Read only this group's active members via the secondary index; the filter
+	// engine applies the identical recipient pipeline as a full-table build.
+	members := s.Listeners.ActiveGroup(listeners.GroupScope{Interface: interfaceName, Group: key.Group}, now)
+	plan := s.Filters.BuildPlan(interfaceName, group, source, members, now)
 	if err := s.Plans.Publish(plan); err != nil {
 		return filters.Plan{}, err
 	}
@@ -173,21 +296,13 @@ func (s *Service) Send(datagram forward.Datagram) (forward.Result, monitor.Repor
 }
 
 func (s *Service) RebuildPlans(sources []netip.Addr) ([]filters.Plan, error) {
-	groups := make(map[string]struct {
-		iface string
-		group netip.Addr
-	})
-	for _, member := range s.Listeners.Active("", s.clock.Now()) {
-		key := member.Key.Interface + "\x00" + member.Key.Group.String()
-		groups[key] = struct {
-			iface string
-			group netip.Addr
-		}{member.Key.Interface, member.Key.Group}
-	}
-	plans := make([]filters.Plan, 0, len(groups)*len(sources))
-	for _, item := range groups {
+	// Enumerate only populated (interface, group) buckets from the secondary
+	// index instead of scanning every active member to rediscover groups.
+	scopes := s.Listeners.ActiveGroups()
+	plans := make([]filters.Plan, 0, len(scopes)*len(sources))
+	for _, scope := range scopes {
 		for _, source := range sources {
-			plan, err := s.PublishPlan(item.iface, item.group, source)
+			plan, err := s.PublishPlan(scope.Interface, scope.Group, source)
 			if err != nil {
 				return nil, err
 			}

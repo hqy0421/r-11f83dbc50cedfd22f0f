@@ -3,6 +3,8 @@ package listeners
 import (
 	"errors"
 	"fmt"
+	"net/netip"
+	"sort"
 	"sync"
 	"time"
 )
@@ -15,9 +17,19 @@ var (
 
 type Observer func(Change)
 
+// GroupScope identifies one (interface, group) membership bucket. It is the
+// smallest unit a single receiver rule change can affect, and backs the
+// secondary index used by scoped plan rebuilds so refreshing one receiver never
+// scans membership of unrelated groups.
+type GroupScope struct {
+	Interface string
+	Group     netip.Addr
+}
+
 type Table struct {
 	mu          sync.RWMutex
 	members     map[Key]Member
+	groups      map[GroupScope]map[Key]struct{}
 	revision    uint64
 	changes     []Change
 	observers   map[uint64]Observer
@@ -28,6 +40,7 @@ type Table struct {
 func NewTable() *Table {
 	return &Table{
 		members:     make(map[Key]Member),
+		groups:      make(map[GroupScope]map[Key]struct{}),
 		observers:   make(map[uint64]Observer),
 		changeLimit: 8192,
 	}
@@ -88,6 +101,7 @@ func (t *Table) Apply(upsert Upsert) (Member, bool, error) {
 		member.Reason = ReasonJoined
 	}
 	t.members[upsert.Key] = member
+	t.indexSetLocked(upsert.Key)
 	change := t.appendChangeLocked(upsert.At, upsert.Key, ptrIf(exists, previous), &member, member.Reason, upsert.Sequence, upsert.Generation)
 	observers := t.copyObserversLocked()
 	t.mu.Unlock()
@@ -130,6 +144,7 @@ func (t *Table) Remove(remove Remove) (bool, error) {
 		return false, ErrStaleSequence
 	}
 	delete(t.members, remove.Key)
+	t.indexDeleteLocked(remove.Key)
 	change := t.appendChangeLocked(remove.At, remove.Key, &previous, nil, remove.Reason, remove.Sequence, remove.Generation)
 	observers := t.copyObserversLocked()
 	t.mu.Unlock()
@@ -183,6 +198,69 @@ func (t *Table) Active(interfaceName string, at time.Time) []Member {
 	return members
 }
 
+// ActiveGroup returns only the active members of one (interface, group) bucket.
+// It is the scoped counterpart of Active: a single-receiver rule refresh reads
+// just this bucket instead of every group on the interface.
+func (t *Table) ActiveGroup(scope GroupScope, at time.Time) []Member {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	keys := t.groups[scope]
+	members := make([]Member, 0, len(keys))
+	for key := range keys {
+		member, exists := t.members[key]
+		if exists && member.Active(at) {
+			members = append(members, cloneMember(member))
+		}
+	}
+	SortMembers(members)
+	return members
+}
+
+// ActiveGroups enumerates the (interface, group) buckets that currently hold at
+// least one member. It lets a rebuild iterate only populated groups rather than
+// scanning the whole membership table.
+func (t *Table) ActiveGroups() []GroupScope {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	scopes := make([]GroupScope, 0, len(t.groups))
+	for scope, keys := range t.groups {
+		if len(keys) > 0 {
+			scopes = append(scopes, scope)
+		}
+	}
+	sort.Slice(scopes, func(i, j int) bool {
+		if scopes[i].Interface != scopes[j].Interface {
+			return scopes[i].Interface < scopes[j].Interface
+		}
+		return scopes[i].Group.Compare(scopes[j].Group) < 0
+	})
+	return scopes
+}
+
+func (t *Table) indexSetLocked(key Key) {
+	scope := GroupScope{Interface: key.Interface, Group: key.Group}
+	if t.groups[scope] == nil {
+		t.groups[scope] = make(map[Key]struct{})
+	}
+	t.groups[scope][key] = struct{}{}
+}
+
+func (t *Table) indexDeleteLocked(key Key) {
+	scope := GroupScope{Interface: key.Interface, Group: key.Group}
+	bucket := t.groups[scope]
+	delete(bucket, key)
+	if len(bucket) == 0 {
+		delete(t.groups, scope)
+	}
+}
+
+func (t *Table) rebuildIndexLocked() {
+	t.groups = make(map[GroupScope]map[Key]struct{})
+	for key := range t.members {
+		t.indexSetLocked(key)
+	}
+}
+
 func (t *Table) View(changeAfter uint64) View {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -227,6 +305,7 @@ func (t *Table) Replace(members []Member, revision uint64, at time.Time) error {
 	t.members = next
 	t.revision = revision
 	t.changes = nil
+	t.rebuildIndexLocked()
 	t.mu.Unlock()
 	return nil
 }

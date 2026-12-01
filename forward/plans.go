@@ -2,9 +2,11 @@ package forward
 
 import (
 	"errors"
+	"sort"
 	"sync"
 
 	"groupferry/filters"
+	"groupferry/listeners"
 )
 
 type PublishFault string
@@ -81,4 +83,21 @@ func (s *PlanStore) All() []filters.Plan {
 		result = append(result, filters.ClonePlan(plan))
 	}
 	return result
+}
+
+// AffectedKeys returns the plan keys that intersect one (interface, group)
+// bucket. It exposes only keys — never recipient slices — so an incremental
+// refresh can discover which published sources must be rebuilt without copying
+// every plan's recipients on the interface.
+func (s *PlanStore) AffectedKeys(scope listeners.GroupScope) []filters.PlanKey {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	keys := make([]filters.PlanKey, 0)
+	for key := range s.plans {
+		if key.Interface == scope.Interface && key.Group == scope.Group.Unmap() {
+			keys = append(keys, key)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].Source.Compare(keys[j].Source) < 0 })
+	return keys
 }
